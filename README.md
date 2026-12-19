@@ -138,6 +138,22 @@ Returns click stats for a short link (`200 OK`), or `404` if not found. `clicks_
 }
 ```
 
+## V2 Analytics
+
+- **What V2 collects:**
+  - `country`: 2-letter ISO code looked up from the local ip66 country-only GeoIP database (`region` and `city` are always `NULL`). Raw IPs are discarded at request time and never persisted.
+  - `device`, `browser`, `os`: parsed by a lightweight hand-rolled User-Agent matcher (`services/visitor_parsing.py`).
+  - `referrer`: `Referer` header truncated to 512 chars; `NULL` or empty values are bucketed as `"direct"`.
+  - `visitor_hash`: daily-salted SHA-256 of `ip|user_agent|short_code|YYYY-MM-DD` (UTC). Unique visitors are privacy-preserving estimates, not exact people.
+- **Known limitations:**
+  - `region` and `city` are always `NULL` with the country-only GeoIP database.
+  - `X-Forwarded-For` is client-spoofable unless running behind a trusted reverse proxy.
+  - Bots and link previews are currently counted (bot filtering is planned for V3).
+  - Unique visitors are counted per UTC day, not lifetime (the same visitor on two UTC days counts as 2).
+- **GeoIP database setup:**
+  - Download `ip66.mmdb` from `https://downloads.ip66.dev/db/ip66.mmdb` and save it to `geoip/GeoLite2-City.mmdb` (gitignored), or point `GEOIP_DB_PATH` to its location.
+  - GeoIP data provided by [ip66.dev](https://ip66.dev) under CC BY 4.0.
+
 ## Database Migrations
 
 - Apply migrations: `alembic upgrade head`
