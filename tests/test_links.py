@@ -509,7 +509,7 @@ def test_redirect_captures_referrer_and_visitor_hash(client, test_database):
     assert click.country is None
     assert click.region is None
     assert click.city is None
-    assert click.device is None
+    assert click.device == "other"
     assert click.browser is None
     assert click.os is None
 
@@ -595,3 +595,103 @@ def test_redirect_still_works_when_metadata_capture_fails(client, test_database,
     assert click is not None
     assert click.referrer is None
     assert click.visitor_hash is not None
+
+
+def test_redirect_parses_user_agent_and_geo(client, test_database):
+    create_response = client.post(
+        "/links",
+        json={"url": "https://example.com/parsed-target"},
+    )
+    short_code = create_response.json()["short_code"]
+    iphone_ua = (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    )
+
+    response = client.get(
+        f"/{short_code}",
+        headers={
+            "User-Agent": iphone_ua,
+            "X-Forwarded-For": "8.8.8.8",
+        },
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://example.com/parsed-target"
+
+    with test_database() as db:
+        link_id = db.scalar(select(Link.id).where(Link.short_code == short_code))
+        click = db.scalar(select(ClickEvent).where(ClickEvent.link_id == link_id))
+
+    assert click is not None
+    assert click.device == "mobile"
+    assert click.browser == "safari"
+    assert click.os == "ios"
+    assert click.country == "US"
+    assert click.region is None
+    assert click.city is None
+
+
+def test_redirect_with_empty_ua_and_no_ip(client, test_database):
+    create_response = client.post(
+        "/links",
+        json={"url": "https://example.com/empty-ua"},
+    )
+    short_code = create_response.json()["short_code"]
+
+    response = client.get(
+        f"/{short_code}",
+        headers={"User-Agent": ""},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://example.com/empty-ua"
+
+    with test_database() as db:
+        link_id = db.scalar(select(Link.id).where(Link.short_code == short_code))
+        click = db.scalar(select(ClickEvent).where(ClickEvent.link_id == link_id))
+
+    assert click is not None
+    assert click.device == "other"
+    assert click.browser is None
+    assert click.os is None
+    assert click.country is None
+    assert click.region is None
+    assert click.city is None
+
+
+def test_redirect_still_records_click_when_ua_parser_fails(
+    client,
+    test_database,
+    monkeypatch,
+):
+    create_response = client.post(
+        "/links",
+        json={"url": "https://example.com/ua-failure"},
+    )
+    short_code = create_response.json()["short_code"]
+
+    def fail_parse_ua(user_agent):
+        raise RuntimeError("ua parse boom")
+
+    monkeypatch.setattr(shortener, "parse_user_agent", fail_parse_ua)
+
+    response = client.get(
+        f"/{short_code}",
+        headers={"User-Agent": "BrokenAgent/1.0"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://example.com/ua-failure"
+
+    with test_database() as db:
+        link_id = db.scalar(select(Link.id).where(Link.short_code == short_code))
+        click = db.scalar(select(ClickEvent).where(ClickEvent.link_id == link_id))
+
+    assert click is not None
+    assert click.device is None
+    assert click.browser is None
+    assert click.os is None

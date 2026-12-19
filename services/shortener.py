@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import secrets
 import string
 from datetime import datetime, timezone
@@ -9,6 +10,9 @@ from sqlalchemy.orm import Session
 
 from models.click import ClickEvent
 from models.link import Link
+from services.visitor_parsing import lookup_geo, parse_user_agent
+
+logger = logging.getLogger(__name__)
 
 ALPHABET = string.ascii_letters + string.digits
 MAX_CODE_ATTEMPTS = 5
@@ -60,9 +64,27 @@ def record_click(
     visitor_hash = hashlib.sha256(raw_visitor.encode("utf-8")).hexdigest()
     truncated_referrer = referrer[:MAX_REFERRER_LENGTH] if referrer is not None else None
 
+    ua_info: dict[str, str | None] = {"device": None, "browser": None, "os": None}
+    geo_info: dict[str, str | None] = {"country": None, "region": None, "city": None}
+    try:
+        ua_info = parse_user_agent(user_agent or "")
+    except Exception:
+        logger.exception("Failed to parse user agent for link_id=%s", link_id)
+
+    try:
+        geo_info = lookup_geo(ip or "")
+    except Exception:
+        logger.exception("Failed to look up geo info for link_id=%s", link_id)
+
     click_event = ClickEvent(
         link_id=link_id,
         clicked_at=now,
+        country=geo_info.get("country"),
+        region=geo_info.get("region"),
+        city=geo_info.get("city"),
+        device=ua_info.get("device"),
+        browser=ua_info.get("browser"),
+        os=ua_info.get("os"),
         referrer=truncated_referrer,
         visitor_hash=visitor_hash,
     )
