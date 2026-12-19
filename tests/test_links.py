@@ -280,6 +280,12 @@ def test_analytics_for_link_with_zero_clicks(client):
         "total_clicks": 0,
         "last_clicked_at": None,
         "clicks_over_time": [],
+        "unique_visitors": 0,
+        "clicks_by_country": [],
+        "clicks_by_device": [],
+        "clicks_by_browser": [],
+        "clicks_by_os": [],
+        "clicks_by_referrer": [],
     }
 
 

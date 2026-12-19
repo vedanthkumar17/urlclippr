@@ -2,10 +2,12 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
-from database import Base, DATABASE_URL, engine
+from database import Base, DATABASE_URL, engine, get_db
+from main import app
 from models.click import ClickEvent
 from models.link import Link
 from services.analytics import (
@@ -253,3 +255,168 @@ def test_clicks_over_time_and_unique_visitors_utc_date_filters(test_database):
             )
             == 0
         )
+
+
+@pytest.fixture
+def client(test_database):
+    def override_get_db():
+        db = test_database()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_analytics_endpoint_returns_all_breakdowns(client, test_database):
+    with test_database() as db:
+        link = _create_link(db, "Endpt1")
+        db.add_all(
+            [
+                ClickEvent(
+                    link_id=link.id,
+                    clicked_at=datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
+                    country="US",
+                    device="mobile",
+                    browser="safari",
+                    os="ios",
+                    referrer="https://news.ycombinator.com/",
+                    visitor_hash="v1",
+                ),
+                ClickEvent(
+                    link_id=link.id,
+                    clicked_at=datetime(2026, 1, 2, 10, 0, tzinfo=timezone.utc),
+                    country="US",
+                    device="desktop",
+                    browser="chrome",
+                    os="windows",
+                    referrer=None,
+                    visitor_hash="v1",
+                ),
+                ClickEvent(
+                    link_id=link.id,
+                    clicked_at=datetime(2026, 1, 3, 10, 0, tzinfo=timezone.utc),
+                    country="IN",
+                    device="desktop",
+                    browser="chrome",
+                    os="windows",
+                    referrer="",
+                    visitor_hash="v2",
+                ),
+            ]
+        )
+        db.commit()
+
+    response = client.get("/links/Endpt1/analytics")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["short_code"] == "Endpt1"
+    assert body["total_clicks"] == 3
+    assert body["unique_visitors"] == 2
+    assert body["clicks_by_country"] == [
+        {"country": "US", "clicks": 2},
+        {"country": "IN", "clicks": 1},
+    ]
+    assert body["clicks_by_device"] == [
+        {"device": "desktop", "clicks": 2},
+        {"device": "mobile", "clicks": 1},
+    ]
+    assert body["clicks_by_browser"] == [
+        {"browser": "chrome", "clicks": 2},
+        {"browser": "safari", "clicks": 1},
+    ]
+    assert body["clicks_by_os"] == [
+        {"os": "windows", "clicks": 2},
+        {"os": "ios", "clicks": 1},
+    ]
+    assert body["clicks_by_referrer"] == [
+        {"referrer": "direct", "clicks": 2},
+        {"referrer": "https://news.ycombinator.com/", "clicks": 1},
+    ]
+    assert body["clicks_over_time"] == [
+        {"date": "2026-01-01", "count": 1},
+        {"date": "2026-01-02", "count": 1},
+        {"date": "2026-01-03", "count": 1},
+    ]
+
+
+def test_analytics_endpoint_empty_link_returns_200_with_empty_lists(
+    client, test_database
+):
+    with test_database() as db:
+        _create_link(db, "EmptyE")
+        db.commit()
+
+    response = client.get("/links/EmptyE/analytics")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "short_code": "EmptyE",
+        "total_clicks": 0,
+        "last_clicked_at": None,
+        "clicks_over_time": [],
+        "unique_visitors": 0,
+        "clicks_by_country": [],
+        "clicks_by_device": [],
+        "clicks_by_browser": [],
+        "clicks_by_os": [],
+        "clicks_by_referrer": [],
+    }
+
+
+def test_analytics_endpoint_unknown_short_code_returns_404(client):
+    response = client.get("/links/missing/analytics")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Short code not found."}
+
+
+def test_analytics_endpoint_start_end_filters_time_series_and_uniques_only(
+    client, test_database
+):
+    with test_database() as db:
+        link = _create_link(db, "Range1")
+        db.add_all(
+            [
+                ClickEvent(
+                    link_id=link.id,
+                    clicked_at=datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
+                    country="US",
+                    visitor_hash="u1",
+                ),
+                ClickEvent(
+                    link_id=link.id,
+                    clicked_at=datetime(2026, 1, 2, 10, 0, tzinfo=timezone.utc),
+                    country="IN",
+                    visitor_hash="u2",
+                ),
+                ClickEvent(
+                    link_id=link.id,
+                    clicked_at=datetime(2026, 1, 3, 10, 0, tzinfo=timezone.utc),
+                    country="DE",
+                    visitor_hash="u3",
+                ),
+            ]
+        )
+        db.commit()
+
+    response = client.get(
+        "/links/Range1/analytics",
+        params={"start": "2026-01-02", "end": "2026-01-02"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["clicks_over_time"] == [{"date": "2026-01-02", "count": 1}]
+    assert body["unique_visitors"] == 1
+    assert body["clicks_by_country"] == [
+        {"country": "DE", "clicks": 1},
+        {"country": "IN", "clicks": 1},
+        {"country": "US", "clicks": 1},
+    ]
