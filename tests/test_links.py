@@ -1,3 +1,4 @@
+import hashlib
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -190,7 +191,7 @@ def test_redirect_still_works_when_click_recording_fails(
     )
     short_code = create_response.json()["short_code"]
 
-    def fail_to_record_click(db, link_id):
+    def fail_to_record_click(db, link_id, **kwargs):
         raise SQLAlchemyError("simulated database failure")
 
     monkeypatch.setattr("routers.links.record_click", fail_to_record_click)
@@ -467,3 +468,130 @@ def test_click_event_analytics_fields_round_trip_and_nullable(test_database):
     assert saved_empty.os is None
     assert saved_empty.referrer is None
     assert saved_empty.visitor_hash is None
+
+
+def test_redirect_captures_referrer_and_visitor_hash(client, test_database):
+    create_response = client.post(
+        "/links",
+        json={"url": "https://example.com/meta-target"},
+    )
+    short_code = create_response.json()["short_code"]
+    spoofed_ip = "203.0.113.10"
+    user_agent = "CustomAgent/1.0"
+    long_referrer = "https://referrer.example/" + ("x" * 600)
+
+    response = client.get(
+        f"/{short_code}",
+        headers={
+            "X-Forwarded-For": f"{spoofed_ip}, 10.0.0.1",
+            "User-Agent": user_agent,
+            "Referer": long_referrer,
+        },
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://example.com/meta-target"
+
+    with test_database() as db:
+        link_id = db.scalar(select(Link.id).where(Link.short_code == short_code))
+        click = db.scalar(select(ClickEvent).where(ClickEvent.link_id == link_id))
+
+    assert click is not None
+    expected_day = click.clicked_at.astimezone(timezone.utc).strftime("%Y-%m-%d")
+    expected_hash = hashlib.sha256(
+        f"{spoofed_ip}|{user_agent}|{short_code}|{expected_day}".encode("utf-8")
+    ).hexdigest()
+
+    assert click.referrer == long_referrer[:512]
+    assert len(click.referrer) == 512
+    assert click.visitor_hash == expected_hash
+    assert click.country is None
+    assert click.region is None
+    assert click.city is None
+    assert click.device is None
+    assert click.browser is None
+    assert click.os is None
+
+
+def test_same_day_same_ip_and_ua_produce_same_visitor_hash(client, test_database):
+    create_response = client.post(
+        "/links",
+        json={"url": "https://example.com/same-visitor"},
+    )
+    short_code = create_response.json()["short_code"]
+    headers = {"X-Forwarded-For": "198.51.100.5", "User-Agent": "BrowserA/1.0"}
+
+    for _ in range(2):
+        response = client.get(f"/{short_code}", headers=headers, follow_redirects=False)
+        assert response.status_code == 302
+
+    with test_database() as db:
+        link_id = db.scalar(select(Link.id).where(Link.short_code == short_code))
+        clicks = db.scalars(
+            select(ClickEvent)
+            .where(ClickEvent.link_id == link_id)
+            .order_by(ClickEvent.id)
+        ).all()
+
+    assert len(clicks) == 2
+    assert clicks[0].visitor_hash is not None
+    assert clicks[0].visitor_hash == clicks[1].visitor_hash
+
+
+def test_different_user_agent_produces_different_visitor_hash(client, test_database):
+    create_response = client.post(
+        "/links",
+        json={"url": "https://example.com/diff-ua"},
+    )
+    short_code = create_response.json()["short_code"]
+
+    first = client.get(
+        f"/{short_code}",
+        headers={"X-Forwarded-For": "198.51.100.5", "User-Agent": "BrowserA/1.0"},
+        follow_redirects=False,
+    )
+    second = client.get(
+        f"/{short_code}",
+        headers={"X-Forwarded-For": "198.51.100.5", "User-Agent": "BrowserB/2.0"},
+        follow_redirects=False,
+    )
+    assert first.status_code == 302
+    assert second.status_code == 302
+
+    with test_database() as db:
+        link_id = db.scalar(select(Link.id).where(Link.short_code == short_code))
+        clicks = db.scalars(
+            select(ClickEvent)
+            .where(ClickEvent.link_id == link_id)
+            .order_by(ClickEvent.id)
+        ).all()
+
+    assert len(clicks) == 2
+    assert clicks[0].visitor_hash != clicks[1].visitor_hash
+
+
+def test_redirect_still_works_when_metadata_capture_fails(client, test_database, monkeypatch):
+    create_response = client.post(
+        "/links",
+        json={"url": "https://example.com/meta-failure"},
+    )
+    short_code = create_response.json()["short_code"]
+
+    def fail_metadata(request):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("routers.links._extract_request_metadata", fail_metadata)
+
+    response = client.get(f"/{short_code}", follow_redirects=False)
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://example.com/meta-failure"
+
+    with test_database() as db:
+        link_id = db.scalar(select(Link.id).where(Link.short_code == short_code))
+        click = db.scalar(select(ClickEvent).where(ClickEvent.link_id == link_id))
+
+    assert click is not None
+    assert click.referrer is None
+    assert click.visitor_hash is not None

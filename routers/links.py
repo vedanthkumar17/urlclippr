@@ -43,9 +43,25 @@ def create_link(
     )
 
 
+def _extract_request_metadata(request: Request) -> tuple[str, str, str | None]:
+    # X-Forwarded-For is client-spoofable unless behind a trusted proxy.
+    forwarded_for = request.headers.get("x-forwarded-for")
+    if forwarded_for:
+        ip = forwarded_for.split(",", 1)[0].strip()
+    else:
+        ip = ""
+    if not ip and request.client is not None:
+        ip = request.client.host
+
+    user_agent = request.headers.get("user-agent", "")
+    referrer = request.headers.get("referer")
+    return ip, user_agent, referrer
+
+
 @router.get("/{short_code}")
 def redirect_to_original_url(
     short_code: str,
+    request: Request,
     db: Session = Depends(get_db),
 ) -> RedirectResponse:
     link = get_link_by_short_code(db, short_code)
@@ -57,10 +73,26 @@ def redirect_to_original_url(
         )
 
     link_id = link.id
+    link_short_code = link.short_code
     original_url = link.original_url
 
+    ip = ""
+    user_agent = ""
+    referrer = None
     try:
-        record_click(db, link_id)
+        ip, user_agent, referrer = _extract_request_metadata(request)
+    except Exception:
+        logger.exception("Failed to capture request metadata for link_id=%s", link_id)
+
+    try:
+        record_click(
+            db,
+            link_id,
+            short_code=link_short_code,
+            ip=ip,
+            user_agent=user_agent,
+            referrer=referrer,
+        )
     except SQLAlchemyError:
         logger.exception("Failed to record click for link_id=%s", link_id)
 

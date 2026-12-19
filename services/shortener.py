@@ -1,5 +1,7 @@
+import hashlib
 import secrets
 import string
+from datetime import datetime, timezone
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -41,8 +43,29 @@ def get_link_by_short_code(db: Session, short_code: str) -> Link | None:
     return db.scalar(select(Link).where(Link.short_code == short_code))
 
 
-def record_click(db: Session, link_id: int) -> ClickEvent:
-    click_event = ClickEvent(link_id=link_id)
+MAX_REFERRER_LENGTH = 512
+
+
+def record_click(
+    db: Session,
+    link_id: int,
+    short_code: str = "",
+    ip: str | None = None,
+    user_agent: str | None = None,
+    referrer: str | None = None,
+) -> ClickEvent:
+    now = datetime.now(timezone.utc)
+    day_utc = now.strftime("%Y-%m-%d")
+    raw_visitor = f"{ip or ''}|{user_agent or ''}|{short_code}|{day_utc}"
+    visitor_hash = hashlib.sha256(raw_visitor.encode("utf-8")).hexdigest()
+    truncated_referrer = referrer[:MAX_REFERRER_LENGTH] if referrer is not None else None
+
+    click_event = ClickEvent(
+        link_id=link_id,
+        clicked_at=now,
+        referrer=truncated_referrer,
+        visitor_hash=visitor_hash,
+    )
     db.add(click_event)
 
     try:
