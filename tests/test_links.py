@@ -418,3 +418,52 @@ def test_click_events_link_id_is_indexed_and_cascades_on_delete(client, test_dat
         )
 
     assert remaining_clicks == 0
+
+
+def test_click_event_analytics_fields_round_trip_and_nullable(test_database):
+    with test_database() as db:
+        link = Link(short_code="V2Test", original_url="https://example.com/v2")
+        db.add(link)
+        db.flush()
+
+        populated = ClickEvent(
+            link_id=link.id,
+            country="IN",
+            region="Karnataka",
+            city="Bengaluru",
+            device="mobile",
+            browser="Chrome",
+            os="Android",
+            referrer="https://example.org/ref",
+            visitor_hash="a" * 64,
+        )
+        empty = ClickEvent(link_id=link.id)
+        db.add_all([populated, empty])
+        db.commit()
+
+        events = db.scalars(
+            select(ClickEvent)
+            .where(ClickEvent.link_id == link.id)
+            .order_by(ClickEvent.id)
+        ).all()
+
+    assert len(events) == 2
+
+    saved_populated, saved_empty = events
+    assert saved_populated.country == "IN"
+    assert saved_populated.region == "Karnataka"
+    assert saved_populated.city == "Bengaluru"
+    assert saved_populated.device == "mobile"
+    assert saved_populated.browser == "Chrome"
+    assert saved_populated.os == "Android"
+    assert saved_populated.referrer == "https://example.org/ref"
+    assert saved_populated.visitor_hash == "a" * 64
+
+    assert saved_empty.country is None
+    assert saved_empty.region is None
+    assert saved_empty.city is None
+    assert saved_empty.device is None
+    assert saved_empty.browser is None
+    assert saved_empty.os is None
+    assert saved_empty.referrer is None
+    assert saved_empty.visitor_hash is None
