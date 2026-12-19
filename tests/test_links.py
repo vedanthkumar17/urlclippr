@@ -3,8 +3,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, select, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import create_engine, delete, func, inspect, select, text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from database import Base, DATABASE_URL, engine, get_db
@@ -360,3 +360,61 @@ def test_analytics_groups_clicks_by_utc_day(client, test_database):
     assert datetime.fromisoformat(
         body["last_clicked_at"].replace("Z", "+00:00")
     ) == datetime(2026, 1, 3, 1, 0, tzinfo=timezone.utc)
+
+
+def test_reserved_short_code_is_skipped(client, monkeypatch):
+    generated_codes = iter(["health", "Health", "Ab12Cd"])
+    monkeypatch.setattr(shortener, "generate_short_code", lambda: next(generated_codes))
+
+    response = client.post(
+        "/links",
+        json={"url": "https://example.com/not-health"},
+    )
+
+    assert response.status_code == 201
+    assert response.json()["short_code"] == "Ab12Cd"
+
+
+def test_non_collision_integrity_error_is_not_retried(test_database, monkeypatch):
+    attempts = 0
+
+    def fake_generate_short_code():
+        nonlocal attempts
+        attempts += 1
+        return f"Code{attempts:02d}"
+
+    monkeypatch.setattr(shortener, "generate_short_code", fake_generate_short_code)
+
+    with test_database() as db:
+        with pytest.raises(IntegrityError):
+            shortener.create_short_link(db, None)
+
+    assert attempts == 1
+
+
+def test_click_events_link_id_is_indexed_and_cascades_on_delete(client, test_database):
+    create_response = client.post(
+        "/links",
+        json={"url": "https://example.com/cascade-test"},
+    )
+    short_code = create_response.json()["short_code"]
+
+    redirect_response = client.get(f"/{short_code}", follow_redirects=False)
+    assert redirect_response.status_code == 302
+
+    with test_database() as db:
+        inspector = inspect(db.get_bind())
+        indexed_columns = [idx["column_names"] for idx in inspector.get_indexes("click_events")]
+        assert ["link_id"] in indexed_columns
+
+        link_id = db.scalar(select(Link.id).where(Link.short_code == short_code))
+        db.execute(delete(Link).where(Link.id == link_id))
+        db.commit()
+
+        remaining_clicks = db.scalar(
+            select(func.count())
+            .select_from(ClickEvent)
+            .where(ClickEvent.link_id == link_id)
+        )
+
+    assert remaining_clicks == 0

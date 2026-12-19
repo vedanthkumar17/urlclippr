@@ -10,14 +10,31 @@ from models.link import Link
 
 ALPHABET = string.ascii_letters + string.digits
 MAX_CODE_ATTEMPTS = 5
+RESERVED_SHORT_CODES = frozenset({"health", "links", "docs", "redoc"})
+SHORT_CODE_INDEX_NAME = "ix_links_short_code"
 
 
 class ShortCodeGenerationError(Exception):
     pass
 
 
+def _is_short_code_collision(exc: IntegrityError) -> bool:
+    orig = exc.orig
+    if orig is None:
+        return False
+
+    sqlstate = getattr(orig, "sqlstate", None)
+    diag = getattr(orig, "diag", None)
+    constraint_name = getattr(diag, "constraint_name", None) if diag else None
+
+    return sqlstate == "23505" and constraint_name == SHORT_CODE_INDEX_NAME
+
+
 def generate_short_code() -> str:
-    return "".join(secrets.choice(ALPHABET) for _ in range(6))
+    while True:
+        code = "".join(secrets.choice(ALPHABET) for _ in range(6))
+        if code.lower() not in RESERVED_SHORT_CODES:
+            return code
 
 
 def get_link_by_short_code(db: Session, short_code: str) -> Link | None:
@@ -39,17 +56,23 @@ def record_click(db: Session, link_id: int) -> ClickEvent:
 
 def create_short_link(db: Session, original_url: str) -> Link:
     for _ in range(MAX_CODE_ATTEMPTS):
+        short_code = generate_short_code()
+        if short_code.lower() in RESERVED_SHORT_CODES:
+            continue
+
         link = Link(
-            short_code=generate_short_code(),
+            short_code=short_code,
             original_url=original_url,
         )
         db.add(link)
 
         try:
             db.commit()
-        except IntegrityError:
+        except IntegrityError as exc:
             db.rollback()
-            continue
+            if _is_short_code_collision(exc):
+                continue
+            raise
 
         db.refresh(link)
         return link
